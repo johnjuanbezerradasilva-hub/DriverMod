@@ -13,7 +13,7 @@ MYMODCFG(local.drivermode, DriverMode, 1.0, user)
 // ETAPA 2 = + troca de lugar: seguidor vira motorista, voce vira passageiro, os outros entram
 // ETAPA 3 = + com a policia na sua cola, o motorista foge (mais rapido)
 // ETAPA 4 = + os outros passageiros fazem drive-by em ameacas e na policia
-#define STAGE             1
+#define STAGE             2
 #define SCAN_MS           500
 #define STATE_TIMEOUT_MS  9000
 #define CRUISE_SPEED      18.0f
