@@ -2,492 +2,270 @@
 #include <mod/logger.h>
 #include <mod/config.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <math.h>
 
 MYMODCFG(local.drivermode, DriverMode, 1.0, user)
 
-#define SCAN_MS           500
-#define STATE_TIMEOUT_MS  9000
-#define CRUISE_SPEED      22.0f
-#define FLEE_SPEED        38.0f
-#define DRIVE_STYLE       2
-#define WAYPOINT_RADIUS   8.0f
-#define ARRIVE_DIST       16.0f
-#define MAX_DIST          60.0f
-#define SIDE_RATIO        1.0f
-#define DRIVEBY_COOLDOWN  4000
-#define BOARD_RADIUS      40.0f
-
-#define TASK_KILL_PED_ON_FOOT          1000
-#define TASK_KILL_PED_ON_FOOT_STEALTH  1028
-#define RADAR_SPRITE_WAYPOINT          41
-#define MAX_RADAR_TRACES               250
-#define RADAR_TRACE_SIZE               0x28
-#define MAXF                           8
+#define SCAN_MS          500
+#define TIMEOUT_MS       9000
+#define CRUISE_SPEED     22.0f
+#define FLEE_SPEED       38.0f
+#define DRIVE_STYLE      2
+#define ARRIVE_DIST      16.0f
+#define MAX_DIST         60.0f
+#define DRIVEBY_CD       4000
+#define BOARD_RADIUS     40.0f
+#define MAXF             8
 
 struct CVector { float x, y, z; };
-
 typedef void*   (*GetPad_t)(int);
-typedef uint8_t (*HornJustDown_t)(void* pad);
-typedef uint8_t (*IsAlive_t)(void* ped);
-typedef uint8_t (*IsInPlayersGroup_t)(void* ped);
-typedef void*   (*GetPedH_t)(int handle);
-typedef int     (*GetPedRef_t)(void*);
-typedef void*   (*FindPlayerWanted_t)(int);
-typedef void*   (*FindActiveTask_t)(void* taskMgr, int type);
+typedef uint8_t (*Bool1_t)(void*);
+typedef void*   (*GetPedH_t)(int);
+typedef int     (*GetRef_t)(void*);
+typedef void*   (*Wanted_t)(int);
+typedef void*   (*FindTask_t)(void*, int);
 typedef void    (*Help_t)(const char*, uint16_t*, bool, bool, bool, unsigned);
 typedef void*   (*TaskNew_t)(unsigned);
-typedef void*   (*LeaveCar_t)(void* self, void* veh, int door, int delay, bool sensible, bool force);
-typedef void*   (*Shuffle_t)(void* self, void* veh);
-typedef void*   (*EnterPassenger_t)(void* self, void* veh, int seat, bool carryOn);
-typedef void*   (*Wander_t)(void* self, void* veh, int style, float speed);
-typedef void*   (*DriveToPoint_t)(void* self, void* veh, const CVector* target, float speed, int modelIndex, int unused, float radius, int style);
-typedef void*   (*DriveBy_t)(void* self, void* target, const float* pos, float abortRange, int8_t freq, int8_t style, bool rhs);
-typedef void    (*AddTask_t)(void* intelligence, void* task, bool);
+typedef void*   (*EnterPass_t)(void*, void*, int, bool);
+typedef void*   (*Wander_t)(void*, void*, int, float);
+typedef void*   (*DrivePt_t)(void*, void*, const CVector*, float, int, int, float, int);
+typedef void*   (*DriveBy_t)(void*, void*, const float*, float, int8_t, int8_t, bool);
+typedef void    (*AddTask_t)(void*, void*, bool);
+typedef void*   (*OutC_t)(void*, void*, int, bool);
+typedef void*   (*InDrvC_t)(void*, void*, void*);
+typedef void*   (*InPasC_t)(void*, void*, int, void*);
+typedef uint8_t (*TaskProc_t)(void*, void*);
+typedef void*   (*TaskDtor_t)(void*);
 
-static GetPad_t           GetPad = nullptr;
-static HornJustDown_t     HornJustDown = nullptr;
-static IsAlive_t          IsAlive = nullptr;
-static IsInPlayersGroup_t IsInPlayersGroup = nullptr;
-static GetPedH_t          GetPedByHandle = nullptr;
-static GetPedRef_t        GetPedRef = nullptr;
-static FindPlayerWanted_t FindPlayerWanted = nullptr;
-static FindActiveTask_t   FindActiveTaskByType = nullptr;
-static Help_t             SetHelpMessage = nullptr;
-static TaskNew_t          TaskNew = nullptr;
-static LeaveCar_t         LeaveCarCtor = nullptr;
-static Shuffle_t          ShuffleCtor = nullptr;
-static EnterPassenger_t   EnterPassengerCtor = nullptr;
-static Wander_t           WanderCtor = nullptr;
-static DriveToPoint_t     DriveToPointCtor = nullptr;
-static DriveBy_t          DriveByCtor = nullptr;
-static AddTask_t          AddTaskPrimaryMaybeInGroup = nullptr;
+static GetPad_t GetPad; static Bool1_t HornDown, IsAlive, InGroup;
+static GetPedH_t GetPedH; static GetRef_t GetPedRef; static Wanted_t FindWanted;
+static FindTask_t FindActiveTask; static Help_t SetHelp; static TaskNew_t TaskNew;
+static EnterPass_t EnterPassC; static Wander_t WanderC; static DrivePt_t DrivePtC;
+static DriveBy_t DriveByC; static AddTask_t AddTask;
+static OutC_t OutC; static InDrvC_t InDrvC; static InPasC_t InPasC;
+static TaskProc_t OutP, InDrvP, InPasP; static TaskDtor_t OutD, InDrvD, InPasD;
+static uint32_t *g_timeMs = nullptr, g_vtAuto = 0;
+static uint8_t **g_pedPool = nullptr, *g_radar = nullptr;
 
-static uint32_t*          g_timeMs      = nullptr;
-static uint8_t**          g_pedPool     = nullptr;
-static uint8_t*           g_radarTraces = nullptr;
-static uint32_t           g_vtAuto      = 0;
+static bool g_active = false, g_arrived = false;
+static uint8_t* g_veh = nullptr;
+static int g_fHandle = 0, g_mode = -1;
+static uint32_t g_lastScan = 0, g_lastMsg = 0;
+static void* g_lastPlayer = nullptr;
+static CVector g_lastWp = {0, 0, 0};
+struct Ord { int h, s; uint32_t ms; };
+static Ord g_board[MAXF], g_dby[MAXF];
 
-static int      g_state      = 0;
-static uint8_t* g_veh        = nullptr;
-static int      g_fHandle    = 0;
-static uint32_t g_stateMs    = 0;
-static uint32_t g_lastScan   = 0;
-static uint32_t g_lastMsg    = 0;
-static void*    g_lastPlayer = nullptr;
-static int      g_driveMode  = -1;
-static CVector  g_lastWp     = { 0.0f, 0.0f, 0.0f };
-static bool     g_arrivedWp  = false;
-
-struct Ord { int handle; int seat; uint32_t ms; };
-static Ord g_board[MAXF];
-static Ord g_dby[MAXF];
-
-static void Say(const char* txt)
-{
-    uint16_t wide[96];
-    int i = 0;
-    for(; txt[i] && i < 95; ++i) wide[i] = (uint16_t)(uint8_t)txt[i];
-    wide[i] = 0;
-    SetHelpMessage("DRVMD", wide, true, false, false, 3000);
+static void Say(const char* txt) {
+    uint16_t w[96]; int i = 0;
+    for(; txt[i] && i < 95; ++i) w[i] = (uint16_t)(uint8_t)txt[i];
+    w[i] = 0; SetHelp("DRVMD", w, true, false, false, 3000);
 }
-
-static void GetPos(void* ent, float* out)
-{
-    uint8_t* e = (uint8_t*)ent;
-    uint8_t* m = *(uint8_t**)(e + 0x14);
-    const float* p = m ? (const float*)(m + 0x30) : (const float*)(e + 4);
-    out[0] = p[0]; out[1] = p[1]; out[2] = p[2];
+static void GetPos(void* e, float* o) {
+    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
+    const float* p = m ? (const float*)(m + 0x30) : (const float*)((uint8_t*)e + 4);
+    o[0] = p[0]; o[1] = p[1]; o[2] = p[2];
 }
+static inline void* Drv(uint8_t* v) { return *(void**)(v + 0x464); }
+static inline void* Pas(uint8_t* v, int i) { return *(void**)(v + 0x468 + 4*i); }
+static inline uint8_t* Veh(void* p) { return *(uint8_t**)((uint8_t*)p + 0x590); }
+static inline void* Intel(void* p) { return *(void**)((uint8_t*)p + 0x440); }
 
-static inline bool     IsAuto(uint8_t* v)             { return *(uint32_t*)v == g_vtAuto; }
-static inline void*    DriverOf(uint8_t* v)           { return *(void**)(v + 0x464); }
-static inline void*    PassengerOf(uint8_t* v, int i) { return *(void**)(v + 0x468 + 4 * i); }
-static inline uint8_t* VehOf(void* ped)               { return *(uint8_t**)((uint8_t*)ped + 0x590); }
+static void WarpOut(void* p, void* v) { alignas(8) uint8_t b[0x80]; OutC(b, v, 0, false); OutP(b, p); OutD(b); }
+static void WarpDrv(void* p, void* v) { alignas(8) uint8_t b[0x80]; InDrvC(b, v, nullptr); InDrvP(b, p); InDrvD(b); }
+static void WarpPas(void* p, void* v, int s) { alignas(8) uint8_t b[0x80]; InPasC(b, v, s, nullptr); InPasP(b, p); InPasD(b); }
 
-static bool Give(void* ped, void* task)
-{
-    void* intel = *(void**)((uint8_t*)ped + 0x440);
-    if(!intel || !task) return false;
-    AddTaskPrimaryMaybeInGroup(intel, task, false);
-    return true;
-}
-
-static bool GiveLeave(void* ped, uint8_t* veh)
-{
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    LeaveCarCtor(t, veh, 0, 0, true, false);
-    return Give(ped, t);
-}
-
-static bool GiveShuffle(void* ped, uint8_t* veh)
-{
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    ShuffleCtor(t, veh);
-    return Give(ped, t);
-}
-
-static bool GiveEnterPass(void* ped, uint8_t* veh, int seat)
-{
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    EnterPassengerCtor(t, veh, seat, false);
-    return Give(ped, t);
-}
-
-static bool GiveWander(void* ped, uint8_t* veh, float speed)
-{
-    void* t = TaskNew(0x80);
-    if(!t) return false;
-    WanderCtor(t, veh, DRIVE_STYLE, speed);
-    return Give(ped, t);
-}
-
-static bool GiveDriveToPoint(void* ped, uint8_t* veh, const CVector& dst, float speed)
-{
-    void* t = TaskNew(0x90);
-    if(!t) return false;
-    DriveToPointCtor(t, veh, &dst, speed, 0, 0, WAYPOINT_RADIUS, DRIVE_STYLE);
-    return Give(ped, t);
-}
-
-static bool GetMapWaypoint(CVector* out)
-{
-    if(!g_radarTraces || !out) return false;
-    for(int i = 0; i < MAX_RADAR_TRACES; ++i)
-    {
-        uint8_t* tr = g_radarTraces + i * RADAR_TRACE_SIZE;
-        if(tr[0x24] == RADAR_SPRITE_WAYPOINT)
-        {
-            const float* p = (const float*)(tr + 0x08);
-            out->x = p[0]; out->y = p[1]; out->z = p[2];
-            return true;
-        }
+static bool GiveTask(void* p, void* t) { void* in = Intel(p); if(!in || !t) return false; AddTask(in, t, false); return true; }
+static bool GetWp(CVector* o) {
+    for(int i = 0; i < 250; ++i) {
+        uint8_t* tr = g_radar + i * 0x28;
+        if(tr[0x24] == 41) { const float* p = (const float*)(tr + 0x08); o->x = p[0]; o->y = p[1]; o->z = p[2]; return true; }
     }
     return false;
 }
-
-static int FreeSeat(uint8_t* veh, uint32_t now)
-{
-    unsigned reserved = 0;
-    for(int i = 0; i < MAXF; ++i)
-        if(g_board[i].handle && now - g_board[i].ms < STATE_TIMEOUT_MS) reserved |= 1u << g_board[i].seat;
-    for(int s = 0; s < 3; ++s)
-    {
-        if(PassengerOf(veh, s)) continue;
-        if(reserved & (1u << s)) continue;
-        return s;
-    }
+static int FreeSeat(uint8_t* v, uint32_t now) {
+    unsigned res = 0;
+    for(int i = 0; i < MAXF; ++i) if(g_board[i].h && now - g_board[i].ms < TIMEOUT_MS) res |= 1u << g_board[i].s;
+    for(int s = 0; s < 3; ++s) if(!Pas(v, s) && !(res & (1u << s))) return s;
     return -1;
 }
-
-static Ord* FindOrd(Ord* arr, int handle, bool create)
-{
-    for(int i = 0; i < MAXF; ++i) if(arr[i].handle == handle) return &arr[i];
-    if(!create) return nullptr;
-    for(int i = 0; i < MAXF; ++i) if(arr[i].handle == 0) { arr[i].handle = handle; arr[i].ms = 0; arr[i].seat = 0; return &arr[i]; }
-    return &arr[0];
+static Ord* FindOrd(Ord* a, int h) {
+    for(int i = 0; i < MAXF; ++i) if(a[i].h == h) return &a[i];
+    for(int i = 0; i < MAXF; ++i) if(!a[i].h) { a[i].h = h; a[i].ms = 0; a[i].s = 0; return &a[i]; }
+    return &a[0];
 }
-
-static void ResetAll()
-{
-    g_state = 0; g_veh = nullptr; g_fHandle = 0;
-    g_driveMode = -1; g_arrivedWp = false;
-    for(int i = 0; i < MAXF; ++i) { g_board[i].handle = 0; g_dby[i].handle = 0; }
+static void ResetAll() {
+    g_active = false; g_veh = nullptr; g_fHandle = 0; g_mode = -1; g_arrived = false;
+    for(int i = 0; i < MAXF; ++i) g_board[i].h = g_dby[i].h = 0;
 }
-
-static void Abort(const char* why)
-{
-    ResetAll();
-    Say(why);
-}
-
-static bool WantsToKill(uint8_t* ped, void* player)
-{
-    uint8_t* intel = *(uint8_t**)(ped + 0x440);
-    if(!intel) return false;
-    void* taskMgr = intel + 4;
-    static const int types[2] = { TASK_KILL_PED_ON_FOOT, TASK_KILL_PED_ON_FOOT_STEALTH };
-    for(int t = 0; t < 2; ++t)
-    {
-        uint8_t* task = (uint8_t*)FindActiveTaskByType(taskMgr, types[t]);
-        if(task && *(void**)(task + 0x10) == player) return true;
+static bool WantsKill(uint8_t* ped, void* pl) {
+    uint8_t* in = (uint8_t*)Intel(ped); if(!in) return false;
+    int tp[2] = {1000, 1028};
+    for(int i = 0; i < 2; ++i) {
+        uint8_t* t = (uint8_t*)FindActiveTask(in + 4, tp[i]);
+        if(t && *(void**)(t + 0x10) == pl) return true;
     }
     return false;
 }
-
-static bool SideOk(const float* me, const float* p, const float* R, const float* F, bool haveRight, bool haveLeft, int* side)
-{
-    *side = 0;
-    if(!R || !F) return true;
-    float dx = p[0] - me[0], dy = p[1] - me[1];
-    float lat = dx * R[0] + dy * R[1];
-    float fwd = dx * F[0] + dy * F[1];
-    if(fabsf(fwd) > fabsf(lat) * SIDE_RATIO) return false;
-    *side = (lat > 0.0f) ? 1 : -1;
-    if(*side > 0 && !haveRight) return false;
-    if(*side < 0 && !haveLeft)  return false;
-    return true;
+static bool SideOk(const float* me, const float* p, const float* R, const float* F, bool hR, bool hL, int* sd) {
+    *sd = 0; if(!R || !F) return true;
+    float dx = p[0] - me[0], dy = p[1] - me[1], lat = dx*R[0] + dy*R[1], fwd = dx*F[0] + dy*F[1];
+    if(fabsf(fwd) > fabsf(lat)) return false;
+    *sd = (lat > 0.0f) ? 1 : -1;
+    return (*sd > 0) ? hR : hL;
 }
 
 DECL_HOOKv(PlayerPed_ProcessControl, void* self)
 {
     PlayerPed_ProcessControl(self);
+    uint8_t* ped = (uint8_t*)self; uint32_t now = *g_timeMs;
+    if(self != g_lastPlayer || now < g_lastScan) { g_lastPlayer = self; g_lastScan = now; ResetAll(); return; }
 
-    uint8_t* ped = (uint8_t*)self;
-    uint32_t now = *g_timeMs;
-
-    if(self != g_lastPlayer || now < g_lastScan)
-    {
-        g_lastPlayer = self; g_lastScan = now;
-        ResetAll();
-        return;
-    }
-
-    if(g_state == 0)
-    {
+    if(!g_active) {
         void* pad = GetPad(0);
-        if(pad && HornJustDown(pad) && now - g_lastMsg > 1500)
-        {
-            g_lastMsg = now;
-            uint8_t* v = VehOf(ped);
-            if(!v || DriverOf(v) != self || !IsAuto(v)) { Say("Dirija um carro com um seguidor de passageiro."); return; }
-            void* f = nullptr;
-            for(int i = 0; i < 3; ++i)
-            {
-                void* p = PassengerOf(v, i);
-                if(p && p != self && IsAlive(p) && IsInPlayersGroup(p)) { f = p; break; }
-            }
+        if(pad && HornDown(pad) && now - g_lastMsg > 1500) {
+            g_lastMsg = now; uint8_t* v = Veh(ped);
+            if(!v || Drv(v) != self || *(uint32_t*)v != g_vtAuto) { Say("Dirija um carro com um seguidor."); return; }
+            void* f = nullptr; int sf = 0;
+            for(int i = 0; i < 3; ++i) { void* p = Pas(v, i); if(p && p != self && IsAlive(p) && InGroup(p)) { f = p; sf = i; break; } }
             if(!f) { Say("Nenhum seguidor no carro."); return; }
-            g_veh = v; g_fHandle = GetPedRef(f);
-            if(GiveLeave(self, v)) { g_state = 1; g_stateMs = now; g_lastScan = now; Say("Trocando de lugar..."); }
-            else Say("Nao consegui mandar sair do carro.");
+            WarpOut(self, v); WarpOut(f, v); WarpDrv(f, v); WarpPas(self, v, sf);
+            if(Drv(v) == f && Veh(self) == v) {
+                g_active = true; g_veh = v; g_fHandle = GetPedRef(f); g_mode = -1; g_arrived = false; g_lastScan = 0;
+                Say("Seguidor dirigindo! Voce e passageiro.");
+            } else Say("Falha ao trocar de lugar.");
         }
         return;
     }
 
     if(now - g_lastScan < SCAN_MS) return;
     g_lastScan = now;
+    uint8_t* F = (uint8_t*)GetPedH(g_fHandle);
+    if(!F || !IsAlive(F) || Veh(ped) != g_veh || Drv(g_veh) != F) { ResetAll(); Say("Modo motorista encerrado."); return; }
 
-    uint8_t* pv = VehOf(ped);
-    uint8_t* F = (uint8_t*)GetPedByHandle(g_fHandle);
-    if(!F || !IsAlive(F)) { Abort("Seguidor perdido. Cancelado."); return; }
-    if(g_state < 4 && now - g_stateMs > STATE_TIMEOUT_MS) { Abort("Troca demorou demais. Cancelado."); return; }
-
-    if(g_state == 1)
-    {
-        if(!pv) { if(GiveShuffle(F, g_veh)) { g_state = 2; g_stateMs = now; } else Abort("Seguidor nao conseguiu."); }
-        return;
-    }
-    if(g_state == 2)
-    {
-        if(DriverOf(g_veh) == F)
-        {
-            int s = FreeSeat(g_veh, now);
-            if(s < 0) s = 0;
-            if(GiveEnterPass(self, g_veh, s)) { g_state = 3; g_stateMs = now; }
-            else Abort("Voce nao conseguiu entrar.");
-        }
-        return;
-    }
-    if(g_state == 3)
-    {
-        if(pv == g_veh && DriverOf(g_veh) == F)
-        {
-            g_state = 4; g_stateMs = now; g_driveMode = -1; g_arrivedWp = false;
-            Say("Seguidor dirigindo. Voce e passageiro.");
-        }
-        return;
-    }
-
-    if(pv != g_veh || DriverOf(g_veh) != F) { ResetAll(); Say("Modo motorista encerrado."); return; }
-
-    void* wanted = FindPlayerWanted(-1);
-    uint8_t* w = (uint8_t*)wanted;
-    int wantedLevel = w ? *(int*)(w + 0x2C) : 0;
-    bool chasing = (wantedLevel > 0);
-
-    CVector wp;
-    bool hasWp = (!chasing) && GetMapWaypoint(&wp);
-
-    if(hasWp)
-    {
-        if(fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f) g_arrivedWp = false;
+    uint8_t* w = (uint8_t*)FindWanted(-1);
+    bool chasing = w && (*(int*)(w + 0x2C) > 0);
+    CVector wp; bool hasWp = (!chasing) && GetWp(&wp);
+    if(hasWp) {
+        if(fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f) g_arrived = false;
         float me[3]; GetPos(g_veh, me);
         float dx = wp.x - me[0], dy = wp.y - me[1];
-        if(dx * dx + dy * dy <= ARRIVE_DIST * ARRIVE_DIST)
-        {
-            if(!g_arrivedWp) { g_arrivedWp = true; Say("Chegamos ao destino marcado!"); g_lastMsg = now; }
+        if(dx*dx + dy*dy <= ARRIVE_DIST*ARRIVE_DIST) {
+            if(!g_arrived) { g_arrived = true; Say("Chegamos ao destino!"); g_lastMsg = now; }
             hasWp = false;
         }
-    }
-    else
-    {
-        g_arrivedWp = false;
-    }
+    } else g_arrived = false;
 
-    int desiredMode = chasing ? 1 : (hasWp ? 2 : 0);
-    bool wpChanged = (desiredMode == 2) && (fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f);
-
-    if(desiredMode != g_driveMode || wpChanged)
-    {
-        bool ok = false;
-        if(desiredMode == 1)      ok = GiveWander(F, g_veh, FLEE_SPEED);
-        else if(desiredMode == 2) ok = GiveDriveToPoint(F, g_veh, wp, CRUISE_SPEED);
-        else                      ok = GiveWander(F, g_veh, CRUISE_SPEED);
-
-        if(ok)
-        {
-            g_driveMode = desiredMode;
-            if(desiredMode == 2) g_lastWp = wp;
-            if(now - g_lastMsg > 1500)
-            {
-                if(desiredMode == 1)      Say("Policia! Motorista fugindo!");
-                else if(desiredMode == 2) Say("Indo para o destino marcado.");
-                else                      Say("Dirigindo tranquilo.");
-                g_lastMsg = now;
-            }
-        }
-    }
-
-    {
-        float me[3]; GetPos(self, me);
-        uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
-        if(pool)
-        {
-            uint8_t* objects = *(uint8_t**)(pool + 0);
-            uint8_t* flags   = *(uint8_t**)(pool + 4);
-            int size         = *(int*)(pool + 8);
-            if(objects && flags && size > 0)
-            {
-                if(size > 140) size = 140;
-                for(int i = 0; i < size; ++i)
-                {
-                    if(flags[i] & 0x80) continue;
-                    uint8_t* p = objects + (size_t)i * 0x7CC;
-                    if(p == ped || p == F || VehOf(p)) continue;
-                    if(!IsAlive(p) || !IsInPlayersGroup(p)) continue;
-                    float q[3]; GetPos(p, q);
-                    float dx = q[0] - me[0], dy = q[1] - me[1];
-                    if(dx * dx + dy * dy > BOARD_RADIUS * BOARD_RADIUS) continue;
-                    Ord* o = FindOrd(g_board, GetPedRef(p), true);
-                    if(now - o->ms < STATE_TIMEOUT_MS) continue;
-                    int s = FreeSeat(g_veh, now);
-                    if(s < 0) continue;
-                    if(GiveEnterPass(p, g_veh, s)) { o->seat = s; o->ms = now; }
+    int dm = chasing ? 1 : (hasWp ? 2 : 0);
+    bool wpChg = (dm == 2) && (fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f);
+    if(dm != g_mode || wpChg) {
+        void* t = TaskNew(0x90);
+        if(t) {
+            if(dm == 2) DrivePtC(t, g_veh, &wp, CRUISE_SPEED, 0, 0, 8.0f, DRIVE_STYLE);
+            else WanderC(t, g_veh, DRIVE_STYLE, dm == 1 ? FLEE_SPEED : CRUISE_SPEED);
+            if(GiveTask(F, t)) {
+                g_mode = dm; if(dm == 2) g_lastWp = wp;
+                if(now - g_lastMsg > 1500) {
+                    Say(dm == 1 ? "Policia! Motorista fugindo!" : (dm == 2 ? "Indo para o marcador." : "Dirigindo tranquilo."));
+                    g_lastMsg = now;
                 }
             }
         }
     }
 
-    {
-        void* members[3]; int mSide[3]; int nM = 0;
-        bool haveR = false, haveL = false;
-        for(int i = 0; i < 3; ++i)
-        {
-            void* p = PassengerOf(g_veh, i);
-            if(!p || p == self || !IsAlive(p) || !IsInPlayersGroup(p)) continue;
-            members[nM] = p; mSide[nM] = (i == 1) ? -1 : 1;
-            if(mSide[nM] > 0) haveR = true; else haveL = true;
-            ++nM;
-        }
-        if(nM > 0)
-        {
+    uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
+    if(pool) {
+        uint8_t* obj = *(uint8_t**)pool, *flg = *(uint8_t**)(pool + 4); int sz = *(int*)(pool + 8);
+        if(obj && flg && sz > 0) {
+            if(sz > 140) sz = 140;
             float me[3]; GetPos(self, me);
-            const float* R = nullptr; const float* Fw = nullptr;
-            uint8_t* vm = *(uint8_t**)(g_veh + 0x14);
-            if(vm) { R = (const float*)(vm + 0x00); Fw = (const float*)(vm + 0x10); }
+            for(int i = 0; i < sz; ++i) {
+                if(flg[i] & 0x80) continue;
+                uint8_t* p = obj + (size_t)i * 0x7CC;
+                if(p == ped || p == F || Veh(p) || !IsAlive(p) || !InGroup(p)) continue;
+                float q[3]; GetPos(p, q); float dx = q[0]-me[0], dy = q[1]-me[1];
+                if(dx*dx + dy*dy > BOARD_RADIUS*BOARD_RADIUS) continue;
+                Ord* o = FindOrd(g_board, GetPedRef(p));
+                if(now - o->ms < TIMEOUT_MS) continue;
+                int s = FreeSeat(g_veh, now); if(s < 0) continue;
+                void* t = TaskNew(0x80);
+                if(t && (EnterPassC(t, g_veh, s, false), GiveTask(p, t))) { o->s = s; o->ms = now; }
+            }
+        }
+    }
 
-            void* best = nullptr; float bestD2 = MAX_DIST * MAX_DIST; int bestSide = 0;
-            if(w) for(int i = 0; i < 10; ++i)
-            {
-                uint8_t* c = *(uint8_t**)(w + 0x1F4 + 4 * i);
-                if(!c || (uintptr_t)c < 0x10000 || !IsAlive(c)) continue;
-                float p[3]; GetPos(c, p);
-                float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
-                float d2 = dx * dx + dy * dy + dz * dz; int sd;
-                if(d2 < bestD2 && SideOk(me, p, R, Fw, haveR, haveL, &sd)) { bestD2 = d2; best = c; bestSide = sd; }
-            }
-            uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
-            if(pool)
-            {
-                uint8_t* objects = *(uint8_t**)(pool + 0);
-                uint8_t* flags   = *(uint8_t**)(pool + 4);
-                int size         = *(int*)(pool + 8);
-                if(objects && flags && size > 0)
-                {
-                    if(size > 140) size = 140;
-                    for(int i = 0; i < size; ++i)
-                    {
-                        if(flags[i] & 0x80) continue;
-                        uint8_t* p = objects + (size_t)i * 0x7CC;
-                        if(p == ped || !IsAlive(p) || IsInPlayersGroup(p)) continue;
-                        if(!WantsToKill(p, self)) continue;
-                        float q[3]; GetPos(p, q);
-                        float dx = q[0] - me[0], dy = q[1] - me[1], dz = q[2] - me[2];
-                        float d2 = dx * dx + dy * dy + dz * dz; int sd;
-                        if(d2 < bestD2 && SideOk(me, q, R, Fw, haveR, haveL, &sd)) { bestD2 = d2; best = p; bestSide = sd; }
-                    }
+    void* mem[3]; int ms[3], nm = 0; bool hR = false, hL = false;
+    for(int i = 0; i < 3; ++i) {
+        void* p = Pas(g_veh, i);
+        if(p && p != self && IsAlive(p) && InGroup(p)) { mem[nm] = p; ms[nm] = (i == 1) ? -1 : 1; (ms[nm] > 0 ? hR : hL) = true; ++nm; }
+    }
+    if(nm > 0) {
+        float me[3]; GetPos(self, me);
+        uint8_t* vm = *(uint8_t**)(g_veh + 0x14);
+        const float* R = vm ? (const float*)vm : nullptr;
+        const float* Fw = vm ? (const float*)(vm + 0x10) : nullptr;
+        void* best = nullptr; float bd2 = MAX_DIST*MAX_DIST; int bsd = 0;
+        if(w) for(int i = 0; i < 10; ++i) {
+            uint8_t* c = *(uint8_t**)(w + 0x1F4 + 4*i);
+            if(!c || (uintptr_t)c < 0x10000 || !IsAlive(c)) continue;
+            float q[3]; GetPos(c, q); float dx = q[0]-me[0], dy = q[1]-me[1], dz = q[2]-me[2], d2 = dx*dx+dy*dy+dz*dz; int sd;
+            if(d2 < bd2 && SideOk(me, q, R, Fw, hR, hL, &sd)) { bd2 = d2; best = c; bsd = sd; }
+        }
+        if(pool) {
+            uint8_t* obj = *(uint8_t**)pool, *flg = *(uint8_t**)(pool + 4); int sz = *(int*)(pool + 8);
+            if(obj && flg && sz > 0) {
+                if(sz > 140) sz = 140;
+                for(int i = 0; i < sz; ++i) {
+                    if(flg[i] & 0x80) continue;
+                    uint8_t* p = obj + (size_t)i * 0x7CC;
+                    if(p == ped || !IsAlive(p) || InGroup(p) || !WantsKill(p, self)) continue;
+                    float q[3]; GetPos(p, q); float dx = q[0]-me[0], dy = q[1]-me[1], dz = q[2]-me[2], d2 = dx*dx+dy*dy+dz*dz; int sd;
+                    if(d2 < bd2 && SideOk(me, q, R, Fw, hR, hL, &sd)) { bd2 = d2; best = p; bsd = sd; }
                 }
             }
-            if(best)
-            {
-                for(int k = 0; k < nM; ++k)
-                {
-                    if(bestSide != 0 && mSide[k] != bestSide) continue;
-                    Ord* o = FindOrd(g_dby, GetPedRef(members[k]), true);
-                    if(now - o->ms < DRIVEBY_COOLDOWN) continue;
-                    void* intel = *(void**)((uint8_t*)members[k] + 0x440);
-                    if(!intel) continue;
-                    void* t = TaskNew(0x80);
-                    if(!t) continue;
-                    DriveByCtor(t, best, nullptr, 100.0f, 90, 4, mSide[k] > 0);
-                    AddTaskPrimaryMaybeInGroup(intel, t, false);
-                    o->ms = now;
-                }
-            }
+        }
+        if(best) for(int k = 0; k < nm; ++k) {
+            if(bsd && ms[k] != bsd) continue;
+            Ord* o = FindOrd(g_dby, GetPedRef(mem[k]));
+            if(now - o->ms < DRIVEBY_CD) continue;
+            void* t = TaskNew(0x80);
+            if(t && (DriveByC(t, best, nullptr, 100.0f, 90, 4, ms[k] > 0), GiveTask(mem[k], t))) o->ms = now;
         }
     }
 }
 
+#define SYM(v, t, n) if(!(v = (t)aml->GetSym(h, n))) return
 extern "C" void OnModLoad()
 {
-    void* h = aml->GetLibHandle("libGTASA.so");
-    if(!h) return;
-
-    GetPad                     = (GetPad_t)aml->GetSym(h, "_ZN4CPad6GetPadEi");
-    HornJustDown               = (HornJustDown_t)aml->GetSym(h, "_ZN4CPad12HornJustDownEv");
-    IsAlive                    = (IsAlive_t)aml->GetSym(h, "_ZNK4CPed7IsAliveEv");
-    IsInPlayersGroup           = (IsInPlayersGroup_t)aml->GetSym(h, "_ZN10CPedGroups16IsInPlayersGroupEPK4CPed");
-    GetPedRef                  = (GetPedRef_t)aml->GetSym(h, "_ZN6CPools9GetPedRefEP4CPed");
-    SetHelpMessage             = (Help_t)aml->GetSym(h, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
-    g_timeMs                   = (uint32_t*)aml->GetSym(h, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    g_pedPool                  = (uint8_t**)aml->GetSym(h, "_ZN6CPools11ms_pPedPoolE");
-    g_radarTraces              = (uint8_t*)aml->GetSym(h, "_ZN6CRadar13ms_RadarTraceE");
-    uint32_t vt                = (uint32_t)aml->GetSym(h, "_ZTV11CAutomobile");
-    void* pc                   = (void*)aml->GetSym(h, "_ZN10CPlayerPed14ProcessControlEv");
-    if(vt) g_vtAuto = vt + 8;
-
-    GetPedByHandle             = (GetPedH_t)aml->GetSym(h, "_ZN6CPools6GetPedEi");
-    FindPlayerWanted           = (FindPlayerWanted_t)aml->GetSym(h, "_Z16FindPlayerWantedi");
-    TaskNew                    = (TaskNew_t)aml->GetSym(h, "_ZN5CTasknwEj");
-    LeaveCarCtor               = (LeaveCar_t)aml->GetSym(h, "_ZN20CTaskComplexLeaveCarC1EP8CVehicleiibb");
-    ShuffleCtor                = (Shuffle_t)aml->GetSym(h, "_ZN24CTaskComplexShuffleSeatsC1EP8CVehicle");
-    EnterPassengerCtor         = (EnterPassenger_t)aml->GetSym(h, "_ZN31CTaskComplexEnterCarAsPassengerC1EP8CVehicleib");
-    WanderCtor                 = (Wander_t)aml->GetSym(h, "_ZN26CTaskComplexCarDriveWanderC1EP8CVehicleif");
-    DriveToPointCtor           = (DriveToPoint_t)aml->GetSym(h, "_ZN24CTaskComplexDriveToPointC1EP8CVehicleRK7CVectorfiifi");
-    AddTaskPrimaryMaybeInGroup = (AddTask_t)aml->GetSym(h, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
-    DriveByCtor                = (DriveBy_t)aml->GetSym(h, "_ZN22CTaskSimpleGangDriveByC1EP7CEntityPK7CVectorfaab");
-    FindActiveTaskByType       = (FindActiveTask_t)aml->GetSym(h, "_ZNK12CTaskManager20FindActiveTaskByTypeEi");
-
-    if(!GetPad || !HornJustDown || !IsAlive || !IsInPlayersGroup || !GetPedRef || !SetHelpMessage ||
-       !g_timeMs || !g_pedPool || !g_radarTraces || !g_vtAuto || !pc ||
-       !GetPedByHandle || !FindPlayerWanted || !TaskNew || !LeaveCarCtor || !ShuffleCtor ||
-       !EnterPassengerCtor || !WanderCtor || !DriveToPointCtor || !AddTaskPrimaryMaybeInGroup ||
-       !DriveByCtor || !FindActiveTaskByType) return;
-
+    void* h = aml->GetLibHandle("libGTASA.so"); if(!h) return;
+    SYM(GetPad, GetPad_t, "_ZN4CPad6GetPadEi");
+    SYM(HornDown, Bool1_t, "_ZN4CPad12HornJustDownEv");
+    SYM(IsAlive, Bool1_t, "_ZNK4CPed7IsAliveEv");
+    SYM(InGroup, Bool1_t, "_ZN10CPedGroups16IsInPlayersGroupEPK4CPed");
+    SYM(GetPedRef, GetRef_t, "_ZN6CPools9GetPedRefEP4CPed");
+    SYM(SetHelp, Help_t, "_ZN4CHud14SetHelpMessageEPKcPtbbbj");
+    SYM(g_timeMs, uint32_t*, "_ZN6CTimer22m_snTimeInMillisecondsE");
+    SYM(g_pedPool, uint8_t**, "_ZN6CPools11ms_pPedPoolE");
+    SYM(g_radar, uint8_t*, "_ZN6CRadar13ms_RadarTraceE");
+    uint32_t vt = (uint32_t)aml->GetSym(h, "_ZTV11CAutomobile");
+    if(!vt) return; g_vtAuto = vt + 8;
+    SYM(GetPedH, GetPedH_t, "_ZN6CPools6GetPedEi");
+    SYM(FindWanted, Wanted_t, "_Z16FindPlayerWantedi");
+    SYM(TaskNew, TaskNew_t, "_ZN5CTasknwEj");
+    SYM(EnterPassC, EnterPass_t, "_ZN31CTaskComplexEnterCarAsPassengerC1EP8CVehicleib");
+    SYM(WanderC, Wander_t, "_ZN26CTaskComplexCarDriveWanderC1EP8CVehicleif");
+    SYM(DrivePtC, DrivePt_t, "_ZN24CTaskComplexDriveToPointC1EP8CVehicleRK7CVectorfiifi");
+    SYM(AddTask, AddTask_t, "_ZN16CPedIntelligence26AddTaskPrimaryMaybeInGroupEP5CTaskb");
+    SYM(DriveByC, DriveBy_t, "_ZN22CTaskSimpleGangDriveByC1EP7CEntityPK7CVectorfaab");
+    SYM(FindActiveTask, FindTask_t, "_ZNK12CTaskManager20FindActiveTaskByTypeEi");
+    SYM(OutC, OutC_t, "_ZN23CTaskSimpleCarSetPedOutC1EP8CVehicleib");
+    SYM(OutP, TaskProc_t, "_ZN23CTaskSimpleCarSetPedOut10ProcessPedEP4CPed");
+    SYM(OutD, TaskDtor_t, "_ZN23CTaskSimpleCarSetPedOutD1Ev");
+    SYM(InDrvC, InDrvC_t, "_ZN30CTaskSimpleCarSetPedInAsDriverC1EP8CVehicleP28CTaskUtilityLineUpPedWithCar");
+    SYM(InDrvP, TaskProc_t, "_ZN30CTaskSimpleCarSetPedInAsDriver10ProcessPedEP4CPed");
+    SYM(InDrvD, TaskDtor_t, "_ZN30CTaskSimpleCarSetPedInAsDriverD1Ev");
+    SYM(InPasC, InPasC_t, "_ZN33CTaskSimpleCarSetPedInAsPassengerC1EP8CVehicleiP28CTaskUtilityLineUpPedWithCar");
+    SYM(InPasP, TaskProc_t, "_ZN33CTaskSimpleCarSetPedInAsPassenger10ProcessPedEP4CPed");
+    SYM(InPasD, TaskDtor_t, "_ZN33CTaskSimpleCarSetPedInAsPassengerD1Ev");
     HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
 }
