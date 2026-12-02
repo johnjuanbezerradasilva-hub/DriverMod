@@ -7,13 +7,6 @@
 
 MYMODCFG(local.drivermode, DriverMode, 1.0, user)
 
-// ===================== AJUSTES =====================
-// COMO USAR: dirigindo um carro com pelo menos 1 seguidor recrutado dentro, BUZINE.
-// - Sem procurado + marcador no mapa -> motorista vai ate o destino marcado
-// - Sem procurado + sem marcador    -> motorista passeia pela cidade
-// - Com procurado (policia atras)   -> motorista ignora marcador e foge rapido
-// - Passageiros recrutados fazem drive-by na policia e em quem tentar matar voce
-// - Voce vai de passageiro e pode atirar normalmente do carro (SMG / drive-by)
 #define SCAN_MS           500
 #define STATE_TIMEOUT_MS  9000
 #define CRUISE_SPEED      22.0f
@@ -25,7 +18,6 @@ MYMODCFG(local.drivermode, DriverMode, 1.0, user)
 #define SIDE_RATIO        1.0f
 #define DRIVEBY_COOLDOWN  4000
 #define BOARD_RADIUS      40.0f
-// ===================================================
 
 #define TASK_KILL_PED_ON_FOOT          1000
 #define TASK_KILL_PED_ON_FOOT_STEALTH  1028
@@ -84,8 +76,6 @@ static uint32_t g_stateMs    = 0;
 static uint32_t g_lastScan   = 0;
 static uint32_t g_lastMsg    = 0;
 static void*    g_lastPlayer = nullptr;
-
-// Modo atual de direcao do motorista: -1 = nenhum, 0 = passeio, 1 = fuga, 2 = destino do mapa
 static int      g_driveMode  = -1;
 static CVector  g_lastWp     = { 0.0f, 0.0f, 0.0f };
 static bool     g_arrivedWp  = false;
@@ -173,9 +163,7 @@ static bool GetMapWaypoint(CVector* out)
         if(tr[0x24] == RADAR_SPRITE_WAYPOINT)
         {
             const float* p = (const float*)(tr + 0x08);
-            out->x = p[0];
-            out->y = p[1];
-            out->z = p[2];
+            out->x = p[0]; out->y = p[1]; out->z = p[2];
             return true;
         }
     }
@@ -259,7 +247,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         return;
     }
 
-    // ---- comando: buzina ----
     if(g_state == 0)
     {
         void* pad = GetPad(0);
@@ -316,10 +303,8 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         return;
     }
 
-    // ---- estado 4: ativo ----
     if(pv != g_veh || DriverOf(g_veh) != F) { ResetAll(); Say("Modo motorista encerrado."); return; }
 
-    // Verifica nivel de procurado (qualquer estrela > 0 ou policiais em perseguicao)
     void* wanted = FindPlayerWanted(-1);
     uint8_t* w = (uint8_t*)wanted;
     int wantedLevel = w ? *(int*)(w + 0x2C) : 0;
@@ -330,20 +315,12 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
 
     if(hasWp)
     {
-        if(fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f)
-        {
-            g_arrivedWp = false;
-        }
+        if(fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f) g_arrivedWp = false;
         float me[3]; GetPos(g_veh, me);
         float dx = wp.x - me[0], dy = wp.y - me[1];
         if(dx * dx + dy * dy <= ARRIVE_DIST * ARRIVE_DIST)
         {
-            if(!g_arrivedWp)
-            {
-                g_arrivedWp = true;
-                Say("Chegamos ao destino marcado!");
-                g_lastMsg = now;
-            }
+            if(!g_arrivedWp) { g_arrivedWp = true; Say("Chegamos ao destino marcado!"); g_lastMsg = now; }
             hasWp = false;
         }
     }
@@ -352,10 +329,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         g_arrivedWp = false;
     }
 
-    // Decide comportamento do motorista:
-    // 1 = fugindo da policia (prioridade maxima)
-    // 2 = indo para o marcador do mapa
-    // 0 = passeando tranquilo
     int desiredMode = chasing ? 1 : (hasWp ? 2 : 0);
     bool wpChanged = (desiredMode == 2) && (fabsf(wp.x - g_lastWp.x) > 5.0f || fabsf(wp.y - g_lastWp.y) > 5.0f);
 
@@ -380,7 +353,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         }
     }
 
-    // Outros seguidores a pe entram de passageiro
     {
         float me[3]; GetPos(self, me);
         uint8_t* pool = g_pedPool ? *g_pedPool : nullptr;
@@ -396,8 +368,7 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
                 {
                     if(flags[i] & 0x80) continue;
                     uint8_t* p = objects + (size_t)i * 0x7CC;
-                    if(p == ped || p == F) continue;
-                    if(VehOf(p)) continue;
+                    if(p == ped || p == F || VehOf(p)) continue;
                     if(!IsAlive(p) || !IsInPlayersGroup(p)) continue;
                     float q[3]; GetPos(p, q);
                     float dx = q[0] - me[0], dy = q[1] - me[1];
@@ -412,7 +383,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         }
     }
 
-    // Drive-by dos passageiros na policia e em ameacas
     {
         void* members[3]; int mSide[3]; int nM = 0;
         bool haveR = false, haveL = false;
@@ -514,4 +484,10 @@ extern "C" void OnModLoad()
     FindActiveTaskByType       = (FindActiveTask_t)aml->GetSym(h, "_ZNK12CTaskManager20FindActiveTaskByTypeEi");
 
     if(!GetPad || !HornJustDown || !IsAlive || !IsInPlayersGroup || !GetPedRef || !SetHelpMessage ||
-       !g_timeMs || !g_pedPool || !g_radar
+       !g_timeMs || !g_pedPool || !g_radarTraces || !g_vtAuto || !pc ||
+       !GetPedByHandle || !FindPlayerWanted || !TaskNew || !LeaveCarCtor || !ShuffleCtor ||
+       !EnterPassengerCtor || !WanderCtor || !DriveToPointCtor || !AddTaskPrimaryMaybeInGroup ||
+       !DriveByCtor || !FindActiveTaskByType) return;
+
+    HOOKSYM(PlayerPed_ProcessControl, h, "_ZN10CPlayerPed14ProcessControlEv");
+}
