@@ -7,7 +7,7 @@ MYMODCFG(local.chaoscriminals, ChaosCriminals, 1.0, user)
 
 #define MAX_THIEVES    4
 #define SCAN_MS        900
-#define STEAL_CHANCE   30   // % por tentativa quando ha veiculo perto
+#define STEAL_CHANCE   30
 #define SEARCH_RADIUS  30.0f
 #define FLEE_SPEED     34.0f
 #define THIEF_TOUT_MS  14000
@@ -43,7 +43,7 @@ static void GetPos(void* e, CVector* o) {
     o->x = p[0]; o->y = p[1]; o->z = p[2];
 }
 static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
-static inline void* Drv(uint8_t* v) { return *(void**)(v + 0x464); }
+static inline void* Drv(void* v) { return *(void**)((uint8_t*)v + 0x464); }
 static inline uint8_t* Veh(void* p) { return *(uint8_t**)((uint8_t*)p + 0x590); }
 static inline uint8_t* Intel(void* p) { return *(uint8_t**)((uint8_t*)p + 0x440); }
 static void GivePrimary(void* p, void* t) { uint8_t* in = Intel(p); if(in && t) SetTask(in + 4, t, 3, false); }
@@ -71,7 +71,6 @@ static uint8_t* FindTargetVehicle(const CVector& pos) {
         uint32_t vt = *(uint32_t*)v;
         if(vt != g_vtAuto && vt != g_vtBike) continue;
         if(IsTargetedCar(GetVehRef(v))) continue;
-        // Nao tenta roubar carro andando rapido demais (> 14 m/s)
         float* vel = (float*)(v + 0x44);
         if(vel[0]*vel[0] + vel[1]*vel[1] > 0.25f) continue;
 
@@ -95,7 +94,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
     if(now - g_lastScan < SCAN_MS || !g_pedPool || !*g_pedPool) return;
     g_lastScan = now;
 
-    // 1) Atualiza ladroes ativos: se assumiu o volante, foge acelerando
     int activeCount = 0;
     for(int i = 0; i < MAX_THIEVES; ++i) {
         Thief& th = g_th[i];
@@ -112,7 +110,6 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
     }
     if(activeCount >= MAX_THIEVES) return;
 
-    // 2) Escolhe NPCs a pe para roubar carros (do CJ ou de outros NPCs)
     uint8_t *pp = *g_pedPool, *obj = *(uint8_t**)pp, *flg = *(uint8_t**)(pp + 4); int sz = *(int*)(pp + 8);
     if(!obj || !flg || sz <= 0) return; if(sz > 140) sz = 140;
 
@@ -120,8 +117,7 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         if(flg[i] & 0x80) continue;
         uint8_t* p = obj + (size_t)i * 0x7CC;
         if(p == self || Veh(p) || !IsAlive(p) || InGroup(p)) continue;
-        int pt = PedType(p);
-        if(pt == 6) continue; // ignora policiais
+        if(PedType(p) == 6) continue;
 
         int pRef = GetPedRef(p);
         if(IsActiveThief(pRef)) continue;
