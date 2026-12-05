@@ -5,12 +5,12 @@
 
 MYMODCFG(local.chaoscriminals, ChaosCriminals, 1.0, user)
 
-#define MAX_THIEVES    8
-#define SCAN_MS        800
+#define MAX_THIEVES    4
+#define SCAN_MS        900
 #define STEAL_CHANCE   55
-#define SEARCH_RADIUS  35.0f
+#define SEARCH_RADIUS  30.0f
 #define FLEE_SPEED     34.0f
-#define THIEF_TOUT_MS  16000
+#define THIEF_TOUT_MS  14000
 
 struct CVector { float x, y, z; };
 typedef uint8_t (*Bool1_t)(void*);
@@ -18,7 +18,6 @@ typedef int     (*GetRef_t)(void*);
 typedef void*   (*GetEnt_t)(int);
 typedef void*   (*TaskNew_t)(unsigned);
 typedef void*   (*EnterDrv_t)(void*, void*);
-typedef void*   (*EnterPas_t)(void*, void*, int, bool);
 typedef void*   (*Wander_t)(void*, void*, int, float);
 typedef void    (*SetTask_t)(void*, void*, int, bool);
 
@@ -27,7 +26,6 @@ static GetRef_t GetPedRef, GetVehRef;
 static GetEnt_t GetPedH, GetVehH;
 static TaskNew_t TaskNew;
 static EnterDrv_t EnterDrvC;
-static EnterPas_t EnterPasC;
 static Wander_t WanderC;
 static SetTask_t SetTask;
 static uint32_t *g_timeMs = nullptr, g_vtAuto = 0, g_vtBike = 0;
@@ -36,7 +34,7 @@ static uint8_t **g_pedPool = nullptr, **g_vehPool = nullptr;
 static void* g_lastPlayer = nullptr;
 static uint32_t g_lastScan = 0, g_prevT = 0;
 
-struct Thief { int pedRef, vehRef, seat; uint32_t waitMs, endMs; bool driving; };
+struct Thief { int pedRef, vehRef; uint32_t endMs; bool driving; };
 static Thief g_th[MAX_THIEVES];
 
 static void GetPos(void* e, CVector* o) {
@@ -45,12 +43,9 @@ static void GetPos(void* e, CVector* o) {
     o->x = p[0]; o->y = p[1]; o->z = p[2];
 }
 static inline int PedType(void* p) { return *(int*)((uint8_t*)p + 0x59C); }
-static inline bool IsGang(int pt) { return pt >= 7 && pt <= 16; }
 static inline void* Drv(void* v) { return *(void**)((uint8_t*)v + 0x464); }
-static inline void* Pas(void* v, int i) { return *(void**)((uint8_t*)v + 0x468 + 4*i); }
 static inline uint8_t* Veh(void* p) { return *(uint8_t**)((uint8_t*)p + 0x590); }
 static inline uint8_t* Intel(void* p) { return *(uint8_t**)((uint8_t*)p + 0x440); }
-static inline uint8_t MaxPass(void* v) { return *(uint8_t*)((uint8_t*)v + 0x48C); }
 static void GivePrimary(void* p, void* t) { uint8_t* in = Intel(p); if(in && t) SetTask(in + 4, t, 3, false); }
 
 static bool IsTargetedCar(int vRef) {
@@ -64,7 +59,7 @@ static bool IsActiveThief(int pRef) {
     return false;
 }
 
-static uint8_t* FindTargetVehicle(const CVector& pos, bool need4Door) {
+static uint8_t* FindTargetVehicle(const CVector& pos) {
     uint8_t* vp = g_vehPool ? *g_vehPool : nullptr; if(!vp) return nullptr;
     uint8_t *obj = *(uint8_t**)vp, *flg = *(uint8_t**)(vp + 4); int sz = *(int*)(vp + 8);
     if(!obj || !flg || sz <= 0) return nullptr; if(sz > 110) sz = 110;
@@ -74,11 +69,7 @@ static uint8_t* FindTargetVehicle(const CVector& pos, bool need4Door) {
         if(flg[i] & 0x80) continue;
         uint8_t* v = obj + (size_t)i * 0xA2C;
         uint32_t vt = *(uint32_t*)v;
-        if(need4Door) {
-            if(vt != g_vtAuto || MaxPass(v) < 3) continue;
-        } else {
-            if(vt != g_vtAuto && vt != g_vtBike) continue;
-        }
+        if(vt != g_vtAuto && vt != g_vtBike) continue;
         if(IsTargetedCar(GetVehRef(v))) continue;
         float* vel = (float*)(v + 0x44);
         if(vel[0]*vel[0] + vel[1]*vel[1] > 0.25f) continue;
@@ -88,13 +79,6 @@ static uint8_t* FindTargetVehicle(const CVector& pos, bool need4Door) {
         if(d2 < bd2) { bd2 = d2; best = v; }
     }
     return best;
-}
-
-static bool AddThief(int pRef, int vRef, int seat, uint32_t now) {
-    for(int k = 0; k < MAX_THIEVES; ++k) {
-        if(!g_th[k].pedRef) { g_th[k] = {pRef, vRef, seat, 0, now + THIEF_TOUT_MS, false}; return true; }
-    }
-    return false;
 }
 
 DECL_HOOKv(PlayerPed_ProcessControl, void* self)
@@ -118,20 +102,10 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         void* v = GetVehH(th.vehRef);
         if(!p || !v || !IsAlive(p) || now >= th.endMs) { th.pedRef = 0; continue; }
         ++activeCount;
-        if(th.seat == -1 && !th.driving && Veh(p) == v && Drv(v) == p) {
-            if(!th.waitMs) th.waitMs = now + 3500;
-            bool matesReady = true;
-            for(int m = 0; m < MAX_THIEVES; ++m) {
-                if(g_th[m].pedRef && g_th[m].vehRef == th.vehRef && g_th[m].seat >= 0) {
-                    void* mp = GetPedH(g_th[m].pedRef);
-                    if(mp && IsAlive(mp) && Veh(mp) != v) { matesReady = false; break; }
-                }
-            }
-            if(matesReady || now >= th.waitMs) {
-                th.driving = true;
-                void* wt = TaskNew(0x80);
-                if(wt) { WanderC(wt, v, 2, FLEE_SPEED); GivePrimary(p, wt); }
-            }
+        if(!th.driving && Veh(p) == v && Drv(v) == p) {
+            th.driving = true;
+            void* wt = TaskNew(0x80);
+            if(wt) { WanderC(wt, v, 2, FLEE_SPEED); GivePrimary(p, wt); }
         }
     }
     if(activeCount >= MAX_THIEVES) return;
@@ -143,46 +117,26 @@ DECL_HOOKv(PlayerPed_ProcessControl, void* self)
         if(flg[i] & 0x80) continue;
         uint8_t* p = obj + (size_t)i * 0x7CC;
         if(p == self || Veh(p) || !IsAlive(p) || InGroup(p)) continue;
-        int pt = PedType(p);
-        if(pt == 6) continue;
+        if(PedType(p) == 6) continue;
 
         int pRef = GetPedRef(p);
         if(IsActiveThief(pRef)) continue;
         if(((now ^ (uint32_t)pRef ^ (uint32_t)i) % 100) >= STEAL_CHANCE) continue;
 
         CVector pPos; GetPos(p, &pPos);
-
-        // Verifica se ha um grupo de >= 4 membros da mesma gangue juntos
-        uint8_t* mates[3] = {nullptr, nullptr, nullptr};
-        int nMates = 0;
-        if(IsGang(pt)) {
-            for(int j = 0; j < sz && nMates < 3; ++j) {
-                if(j == i || (flg[j] & 0x80)) continue;
-                uint8_t* q = obj + (size_t)j * 0x7CC;
-                if(q == self || Veh(q) || !IsAlive(q) || InGroup(q) || PedType(q) != pt) continue;
-                if(IsActiveThief(GetPedRef(q))) continue;
-                CVector qPos; GetPos(q, &qPos);
-                float dx = qPos.x-pPos.x, dy = qPos.y-pPos.y, dz = qPos.z-pPos.z;
-                if(dx*dx + dy*dy + dz*dz <= 625.0f) mates[nMates++] = q;
-            }
-        }
-
-        bool squadSteal = (nMates == 3) && (activeCount + 4 <= MAX_THIEVES);
-        uint8_t* car = FindTargetVehicle(pPos, squadSteal);
-        if(!car && squadSteal) { squadSteal = false; car = FindTargetVehicle(pPos, false); }
+        uint8_t* car = FindTargetVehicle(pPos);
         if(!car) continue;
 
-        int vRef = GetVehRef(car);
-        void* t = TaskNew(0x80);
-        if(t && AddThief(pRef, vRef, -1, now)) {
-            EnterDrvC(t, car); GivePrimary(p, t); ++activeCount;
-            if(squadSteal) {
-                for(int s = 0; s < 3; ++s) {
-                    void* ptTask = TaskNew(0x80);
-                    if(ptTask && AddThief(GetPedRef(mates[s]), vRef, s, now)) {
-                        EnterPasC(ptTask, car, s, false); GivePrimary(mates[s], ptTask); ++activeCount;
-                    }
+        for(int k = 0; k < MAX_THIEVES; ++k) {
+            if(!g_th[k].pedRef) {
+                void* t = TaskNew(0x80);
+                if(t) {
+                    EnterDrvC(t, car);
+                    GivePrimary(p, t);
+                    g_th[k] = {pRef, GetVehRef(car), now + THIEF_TOUT_MS, false};
+                    ++activeCount;
                 }
+                break;
             }
         }
     }
@@ -200,7 +154,6 @@ extern "C" void OnModLoad()
     SYM(GetVehH, GetEnt_t, "_ZN6CPools10GetVehicleEi");
     SYM(TaskNew, TaskNew_t, "_ZN5CTasknwEj");
     SYM(EnterDrvC, EnterDrv_t, "_ZN28CTaskComplexEnterCarAsDriverC1EP8CVehicle");
-    SYM(EnterPasC, EnterPas_t, "_ZN31CTaskComplexEnterCarAsPassengerC1EP8CVehicleib");
     SYM(WanderC, Wander_t, "_ZN26CTaskComplexCarDriveWanderC1EP8CVehicleif");
     SYM(SetTask, SetTask_t, "_ZN12CTaskManager7SetTaskEP5CTaskib");
     SYM(g_timeMs, uint32_t*, "_ZN6CTimer22m_snTimeInMillisecondsE");
