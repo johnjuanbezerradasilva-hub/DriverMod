@@ -1,20 +1,18 @@
-name: Build
-on: [workflow_dispatch, push]
+name: Build AML Mod
+on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Pegar headers do AML
+      - name: Clone AndroidModLoader
         run: |
-          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader aml_src
-          H=$(find aml_src -name amlmod.h | head -n 1)
-          test -n "$H"
-          cp -r "$(dirname "$H")" jni/mod
-      - name: Compilar
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml
+          cp -r /tmp/aml/mod jni/mod
+      - name: Build
         run: $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
       - uses: actions/upload-artifact@v4
         with:
-          name: SkinFaction
+          name: RiotEffects
           path: libs/armeabi-v7a/*.so
           
