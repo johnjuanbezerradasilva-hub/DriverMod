@@ -1,101 +1,77 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
+#include <mod/config.h>
 #include <stdint.h>
-#include <stdlib.h>
-#include <math.h>
 
-MYMOD(net.johnjuan.rioteffects, RiotEffects, 1.0, JohnJuan)
+MYMODCFG(local.stylekeeper, StyleKeeper, 2.0, user)
 
-struct CVector { float x, y, z; };
-struct CPool { uint8_t* objects; uint8_t* flags; int size; int firstFree; };
+#define OFF_MODEL      0x26
+#define OFF_MOTION     0x4E0
+#define OFF_ANIMTYPE   0x3C
+#define MAX_MODELS     20000
 
-static void* g_lib = nullptr;
-static uint8_t* pLARiots = nullptr;
-static uint8_t* pRiotIntensity = nullptr;
-static CPool** pVehPool = nullptr;
-static uint32_t* pTimeMs = nullptr;
-static void* pFireMgr = nullptr;
+typedef void (*ReApply_t)(void* ped);
 
-static bool  (*IsAlive)(void*) = nullptr;
-static float (*FindGroundZ)(float, float) = nullptr;
-static void  (*StartFire)(void*, const CVector&, void*, float, uint8_t, int8_t, int) = nullptr;
-static bool  (*AddExplosion)(void*, void*, int, CVector, uint32_t, uint8_t, float, uint8_t) = nullptr;
+static ReApply_t ReApply;
+static void**    g_modelInfoPtrs = nullptr;
+static uint32_t  g_vtPedInfo     = 0;
 
-static uint32_t g_lastFireMs = 0;
-static uint32_t g_lastBoomMs = 0;
+static int  g_model = -1;
+static int  g_plain = -1;
+static bool g_have  = false;
 
-static inline void* Veh(void* p) { return *(void**)((uint8_t*)p + 0x590); }
-static inline CVector Pos(void* e) {
-    uint8_t* m = *(uint8_t**)((uint8_t*)e + 0x14);
-    if(m) return *(CVector*)(m + 0x30);
-    return *(CVector*)((uint8_t*)e + 0x04);
-}
-static inline float Dist2(const CVector& a, const CVector& b) {
-    float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return dx*dx + dy*dy + dz*dz;
-}
-
-DECL_HOOK(bool, LaRiotsActiveHook) {
+static bool NpcGroup(int model, int* out)
+{
+    if(model <= 0 || model >= MAX_MODELS) return false;
+    uint8_t* mi = (uint8_t*)g_modelInfoPtrs[model];
+    if(!mi) return false;
+    if(g_vtPedInfo && *(uint32_t*)mi != g_vtPedInfo) return false;
+    *out = *(int*)(mi + OFF_ANIMTYPE);
     return true;
 }
 
-DECL_HOOKv(PlayerControlHook, void* player) {
-    PlayerControlHook(player);
-    if(!player || !pTimeMs) return;
+DECL_HOOKv(PlayerPed_ProcessAnimGroups, void* self)
+{
+    uint8_t* ped   = (uint8_t*)self;
+    int      model = *(uint16_t*)(ped + OFF_MODEL);
+    int*     field = (int*)(ped + OFF_MOTION);
+    int      cur   = *field;
+    int      npc   = 0;
 
-    if(pLARiots) *pLARiots = 1;
-    if(pRiotIntensity) *pRiotIntensity = 100;
-
-    uint32_t now = *pTimeMs;
-    CVector pPos = Pos(player);
-
-    // Fogos extras nas redondezas (casas/estruturas proximas)
-    if(pFireMgr && StartFire && FindGroundZ && now - g_lastFireMs >= 7000) {
-        g_lastFireMs = now;
-        float ang = (float)(rand() % 360) * 0.017453f;
-        float dist = 25.0f + (float)(rand() % 45);
-        CVector fp = { pPos.x + cosf(ang) * dist, pPos.y + sinf(ang) * dist, 0.0f };
-        fp.z = FindGroundZ(fp.x, fp.y) + 0.5f;
-        StartFire(pFireMgr, fp, nullptr, 1.8f, 1, 1, 8000);
+    if(model == 0 || !NpcGroup(model, &npc))
+    {
+        g_model = model; g_have = false;
+        PlayerPed_ProcessAnimGroups(self);
+        return;
     }
 
-    // Carros distantes explodindo aleatoriamente (35m - 85m, nunca o do jogador)
-    if(pVehPool && *pVehPool && AddExplosion && now - g_lastBoomMs >= 11000) {
-        g_lastBoomMs = now;
-        void* myCar = Veh(player);
-        CPool* vp = *pVehPool;
-        for(int tries = 0; tries < 12; ++tries) {
-            int idx = rand() % vp->size;
-            if(vp->flags[idx] & 0x80) continue;
-            void* v = vp->objects + idx * 0xA2C;
-            if(v == myCar) continue;
-            CVector vpPos = Pos(v);
-            float d2 = Dist2(pPos, vpPos);
-            if(d2 >= 1225.0f && d2 <= 7225.0f) {
-                AddExplosion(nullptr, nullptr, 0, vpPos, 0, 1, 1.0f, 0);
-                break;
-            }
-        }
+    if(model != g_model) { g_model = model; g_have = false; }
+
+    if(g_have && cur == npc) *field = g_plain;
+
+    PlayerPed_ProcessAnimGroups(self);
+    int after = *field;
+
+    if(!g_have && after != npc) { g_plain = after; g_have = true; }
+
+    if(g_have && after == g_plain)
+    {
+        *field = npc;
+        if(cur != npc) ReApply(self);
     }
 }
 
-#define SYM(var, name) *(uintptr_t*)(&var) = aml->GetSym(g_lib, name)
+extern "C" void OnModLoad()
+{
+    void* h = aml->GetLibHandle("libGTASA.so");
+    if(!h) return;
 
-extern "C" void OnModLoad() {
-    g_lib = aml->GetLibHandle("libGTASA.so");
-    if(!g_lib) return;
+    ReApply = (ReApply_t)aml->GetSym(h, "_ZN10CPlayerPed16ReApplyMoveAnimsEv");
+    g_modelInfoPtrs = (void**)aml->GetSym(h, "_ZN10CModelInfo16ms_modelInfoPtrsE");
+    uint32_t vt = (uint32_t)aml->GetSym(h, "_ZTV13CPedModelInfo");
+    if(vt) g_vtPedInfo = vt + 8;
+    void* pc = (void*)aml->GetSym(h, "_ZN10CPlayerPed17ProcessAnimGroupsEv");
+    if(!ReApply || !g_modelInfoPtrs || !pc) return;
 
-    SYM(pLARiots, "gbLARiots");
-    SYM(pRiotIntensity, "_ZN11CTheScripts13RiotIntensityE");
-    SYM(pVehPool, "_ZN6CPools15ms_pVehiclePoolE");
-    SYM(pTimeMs, "_ZN6CTimer22m_snTimeInMillisecondsE");
-    pFireMgr = (void*)aml->GetSym(g_lib, "gFireManager");
-
-    SYM(IsAlive, "_ZNK4CPed7IsAliveEv");
-    SYM(FindGroundZ, "_ZN6CWorld19FindGroundZForCoordEff");
-    SYM(StartFire, "_ZN12CFireManager15StartScriptFireERK7CVectorP7CEntityfhai");
-    SYM(AddExplosion, "_ZN10CExplosion12AddExplosionEP7CEntityS1_14eExplosionType7CVectorjhfh");
-
-    HOOKSYM(LaRiotsActiveHook, g_lib, "_ZN10CGameLogic17LaRiotsActiveHereEv");
-    HOOKSYM(PlayerControlHook, g_lib, "_ZN10CPlayerPed14ProcessControlEv");
+    HOOKSYM(PlayerPed_ProcessAnimGroups, h, "_ZN10CPlayerPed17ProcessAnimGroupsEv");
 }
